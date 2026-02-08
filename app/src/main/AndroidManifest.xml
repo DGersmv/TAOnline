@@ -18,6 +18,10 @@
 
     <!-- Разрешение на доступ в интернет -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    
+    <!-- Разрешения для push-уведомлений -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- ✅ Фикс ошибки: указываем, что камера не обязательна -->
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
@@ -91,6 +95,15 @@
         <!-- Экран выбора папок объекта для заказчика -->
         <activity android:name=".ObjectFoldersActivity" android:exported="true"/>
 
+        <!-- Сервис для обработки push-уведомлений FCM -->
+        <service
+            android:name=".notification.TAFirebaseMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+        
         <!-- 📌 Настройки `FileProvider` для работы с фото -->
         <provider
             android:name="androidx.core.content.FileProvider"

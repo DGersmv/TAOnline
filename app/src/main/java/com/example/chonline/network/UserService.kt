@@ -3,6 +3,7 @@ package com.example.chonline.network
 import android.util.Log
 import com.example.chonline.network.ApiConfig
 import okhttp3.*
+import okhttp3.MediaType
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -286,6 +287,185 @@ object UserService {
      */
     fun getPhotoFileUrl(objectId: String, filename: String, email: String): String {
         return ApiConfig.getPhotoFileUrl(objectId, filename, email)
+    }
+    
+    /**
+     * Загрузить фото на сервер (для заказчика)
+     * @param objectId ID объекта
+     * @param email Email заказчика
+     * @param filePath Путь к файлу
+     * @param callback Callback с результатом
+     */
+    fun uploadPhoto(
+        objectId: String,
+        email: String,
+        filePath: String,
+        callback: (Result<JSONObject>) -> Unit
+    ) {
+        try {
+            val client = OkHttpClient()
+            val file = java.io.File(filePath)
+            
+            if (!file.exists()) {
+                callback(Result.failure(IOException("Файл не найден")))
+                return
+            }
+            
+            val requestBody = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("email", email)
+                .addFormDataPart(
+                    "file", file.name,
+                    RequestBody.create(MediaType.parse("image/jpeg"), file)
+                )
+                .build()
+            
+            val request = Request.Builder()
+                .url(ApiConfig.getUserUploadPhotoUrl(objectId))
+                .post(requestBody)
+                .build()
+            
+            client.newCall(request).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    Log.e(TAG, "Ошибка загрузки фото: ${e.message}")
+                    callback(Result.failure(e))
+                }
+                
+                override fun onResponse(call: Call, response: Response) {
+                    response.use {
+                        try {
+                            val responseBody = response.body?.string() ?: "{}"
+                            val jsonResponse = JSONObject(responseBody)
+                            
+                            if (response.isSuccessful && jsonResponse.optBoolean("success", false)) {
+                                callback(Result.success(jsonResponse))
+                            } else {
+                                val errorMessage = jsonResponse.optString("message", "Ошибка загрузки фото")
+                                callback(Result.failure(IOException(errorMessage)))
+                            }
+                        } catch (e: Exception) {
+                            callback(Result.failure(e))
+                        }
+                    }
+                }
+            })
+        } catch (e: Exception) {
+            callback(Result.failure(e))
+        }
+    }
+    
+    /**
+     * Получить комментарии к фото
+     * @param objectId ID объекта
+     * @param photoId ID фото
+     * @param email Email заказчика
+     * @param callback Callback с результатом
+     */
+    fun getPhotoComments(
+        objectId: String,
+        photoId: String,
+        email: String,
+        callback: (Result<List<JSONObject>>) -> Unit
+    ) {
+        val client = OkHttpClient()
+        val url = ApiConfig.getPhotoCommentsUrl(objectId, photoId) + "?email=$email"
+        
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .build()
+        
+        client.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                callback(Result.failure(e))
+            }
+            
+            override fun onResponse(call: Call, response: Response) {
+                response.use {
+                    try {
+                        val responseBody = response.body?.string() ?: "{}"
+                        val jsonResponse = JSONObject(responseBody)
+                        
+                        if (response.isSuccessful && jsonResponse.optBoolean("success", false)) {
+                            val commentsArray = jsonResponse.optJSONArray("comments") ?: JSONArray()
+                            val commentsList = mutableListOf<JSONObject>()
+                            
+                            for (i in 0 until commentsArray.length()) {
+                                commentsArray.optJSONObject(i)?.let { commentsList.add(it) }
+                            }
+                            
+                            callback(Result.success(commentsList))
+                        } else {
+                            val errorMessage = jsonResponse.optString("message", "Ошибка получения комментариев")
+                            callback(Result.failure(IOException(errorMessage)))
+                        }
+                    } catch (e: Exception) {
+                        callback(Result.failure(e))
+                    }
+                }
+            }
+        })
+    }
+    
+    /**
+     * Добавить комментарий к фото
+     * @param objectId ID объекта
+     * @param photoId ID фото
+     * @param email Email заказчика
+     * @param content Текст комментария
+     * @param callback Callback с результатом
+     */
+    fun addPhotoComment(
+        objectId: String,
+        photoId: String,
+        email: String,
+        content: String,
+        callback: (Result<JSONObject>) -> Unit
+    ) {
+        try {
+            val client = OkHttpClient()
+            
+            val jsonBody = JSONObject().apply {
+                put("email", email)
+                put("content", content)
+            }
+            
+            val requestBody = RequestBody.create(
+                MediaType.parse("application/json"),
+                jsonBody.toString()
+            )
+            
+            val request = Request.Builder()
+                .url(ApiConfig.getAddPhotoCommentUrl(objectId, photoId))
+                .post(requestBody)
+                .build()
+            
+            client.newCall(request).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    callback(Result.failure(e))
+                }
+                
+                override fun onResponse(call: Call, response: Response) {
+                    response.use {
+                        try {
+                            val responseBody = response.body?.string() ?: "{}"
+                            val jsonResponse = JSONObject(responseBody)
+                            
+                            if (response.isSuccessful && jsonResponse.optBoolean("success", false)) {
+                                callback(Result.success(jsonResponse))
+                            } else {
+                                val errorMessage = jsonResponse.optString("message", "Ошибка добавления комментария")
+                                callback(Result.failure(IOException(errorMessage)))
+                            }
+                        } catch (e: Exception) {
+                            callback(Result.failure(e))
+                        }
+                    }
+                }
+            })
+        } catch (e: Exception) {
+            callback(Result.failure(e))
+        }
     }
 }
 

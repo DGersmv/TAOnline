@@ -5,6 +5,7 @@ plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
+    id("com.google.gms.google-services")
 }
 
 // Загрузка паролей из keystore.properties (если файл существует)
@@ -122,5 +123,10 @@ dependencies {
 
     // ExifInterface для корректной ориентации изображений
     implementation("androidx.exifinterface:exifinterface:1.3.6")
+    
+    // Firebase Cloud Messaging для push-уведомлений
+    implementation(platform("com.google.firebase:firebase-bom:33.9.0"))
+    implementation("com.google.firebase:firebase-messaging-ktx")
+    implementation("com.google.firebase:firebase-analytics-ktx")
 
 }

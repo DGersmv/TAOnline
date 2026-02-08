@@ -539,24 +539,6 @@ fun PhotoScreen(objectId: String, userId: String? = null, objectTitle: String = 
 
                 Button(
                     onClick = {
-                        // Запускаем Activity для съемки 360 панорамы
-                        val intent = Intent(context, Panorama360Activity::class.java).apply {
-                            putExtra("OBJECT_ID", objectId)
-                            putExtra("OBJECT_TITLE", objectTitle)
-                        }
-                        panorama360Launcher.launch(intent)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = DarkGreen,
-                        contentColor = White1
-                    )
-                ) {
-                    Text("Снять круговую панораму")
-                }
-
-                Button(
-                    onClick = {
                         if (uploadItems.isNotEmpty()) {
                             val itemsToUpload = uploadItems.toList()
                             val intent = Intent(context, UploadActivity::class.java).apply {

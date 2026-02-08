@@ -104,6 +104,27 @@ object ApiConfig {
     }
     
     /**
+     * Получить URL для загрузки фото заказчиком
+     */
+    fun getUserUploadPhotoUrl(objectId: String): String {
+        return "$BASE_URL/api/user/objects/$objectId/upload-photo"
+    }
+    
+    /**
+     * Получить URL для получения комментариев к фото
+     */
+    fun getPhotoCommentsUrl(objectId: String, photoId: String): String {
+        return "$BASE_URL/api/user/objects/$objectId/photos/$photoId/comments"
+    }
+    
+    /**
+     * Получить URL для добавления комментария к фото
+     */
+    fun getAddPhotoCommentUrl(objectId: String, photoId: String): String {
+        return "$BASE_URL/api/user/objects/$objectId/photos/$photoId/comments"
+    }
+
+    /**
      * Таймаут запросов (в секундах)
      */
     const val REQUEST_TIMEOUT = 30L
