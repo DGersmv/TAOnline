@@ -17,10 +17,8 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material3.Button
@@ -33,16 +31,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,8 +42,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -64,7 +54,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import kotlinx.coroutines.launch
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import com.example.chonline.ui.theme.DarkGreen
@@ -85,6 +74,7 @@ import android.hardware.SensorManager
 
 private const val ESTIMATED_STEP_DEGREES = 32f
 private const val FULL_ROTATION_DEGREES = 360f
+private const val FIRST_OVERLAY_THRESHOLD = 8
 
 /**
  * Activity для съемки 360 панорам с визуальным совмещением.
@@ -131,7 +121,6 @@ fun Panorama360Screen(
     val appContext = context.applicationContext
     val workManager = remember { WorkManager.getInstance(appContext) }
     val coroutineScope = rememberCoroutineScope()
-    val alignmentSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val sensorManager = remember {
         context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     }
@@ -146,33 +135,7 @@ fun Panorama360Screen(
     var capturedImages by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var isProcessing by remember { mutableStateOf(false) }
     var previousImageBitmap by remember { mutableStateOf<Bitmap?>(null) }
-
-    var showAlignmentSheet by remember { mutableStateOf(false) }
-    var alignmentFirstBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var alignmentLastBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var alignmentOffsetX by remember { mutableStateOf(0f) }
-    var alignmentOffsetY by remember { mutableStateOf(0f) }
-    var alignmentLoading by remember { mutableStateOf(false) }
-    var alignmentError by remember { mutableStateOf<String?>(null) }
-
-    fun clearAlignmentPreview() {
-        alignmentFirstBitmap?.let { bitmap ->
-            if (!bitmap.isRecycled) {
-                bitmap.recycle()
-            }
-        }
-        alignmentLastBitmap?.let { bitmap ->
-            if (!bitmap.isRecycled) {
-                bitmap.recycle()
-            }
-        }
-        alignmentFirstBitmap = null
-        alignmentLastBitmap = null
-        alignmentLoading = false
-        alignmentError = null
-        alignmentOffsetX = 0f
-        alignmentOffsetY = 0f
-    }
+    var firstImageBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
     // Геометрия видимой части превью камеры (после FIT_CENTER)
     var cameraContentWidthPx by remember { mutableStateOf(0) }
@@ -225,67 +188,12 @@ fun Panorama360Screen(
         }
     }
 
-    if (showAlignmentSheet) {
-        ModalBottomSheet(
-            onDismissRequest = {
-                showAlignmentSheet = false
-                clearAlignmentPreview()
-            },
-            sheetState = alignmentSheetState
-        ) {
-            PanoramaAlignmentSheetContent(
-                alignmentFirstBitmap = alignmentFirstBitmap,
-                alignmentLastBitmap = alignmentLastBitmap,
-                alignmentHorizontalOffset = alignmentOffsetX,
-                alignmentVerticalOffset = alignmentOffsetY,
-                alignmentLoading = alignmentLoading,
-                alignmentError = alignmentError,
-                onHorizontalOffsetChange = { alignmentOffsetX = it },
-                onVerticalOffsetChange = { alignmentOffsetY = it },
-                onStartStitch = {
-                    val workId = UUID.randomUUID()
-                    val request = OneTimeWorkRequestBuilder<PanoramaStitchWorker>()
-                        .setId(workId)
-                        .setInputData(
-                            PanoramaStitchWorker.createInputData(
-                                imageUris = capturedImages,
-                                objectId = objectId,
-                                alignmentOffsetX = alignmentOffsetX,
-                                alignmentOffsetY = alignmentOffsetY
-                            )
-                        )
-                        .build()
-
-                    workManager.enqueue(request)
-                    context.showTopToast("Панорама обрабатывается в фоне")
-                    clearAlignmentPreview()
-                    showAlignmentSheet = false
-                    onPanoramaScheduled(workId)
-                },
-                onKeepShots = {
-                    showAlignmentSheet = false
-                    clearAlignmentPreview()
-                    context.showTopToast("Оставляем кадры без склейки")
-                },
-                onCancelAll = {
-                    val imagesToDelete = capturedImages
-                    clearAlignmentPreview()
-                    coroutineScope.launch {
-                        deleteCapturedImages(context, imagesToDelete)
-                    }
-                    capturedImages = emptyList()
-                    shotCount = 0
-                    previousImageBitmap?.let { bitmap ->
-                        if (!bitmap.isRecycled) {
-                            bitmap.recycle()
-                        }
-                    }
-                    previousImageBitmap = null
-                    showAlignmentSheet = false
-                    isProcessing = false
-                    context.showTopToast("Съёмка панорамы отменена")
-                }
-            )
+    // Подгружаем первый кадр (для замыкания круга)
+    LaunchedEffect(capturedImages.firstOrNull()) {
+        val firstUri = capturedImages.firstOrNull() ?: return@LaunchedEffect
+        firstImageBitmap = withContext(Dispatchers.IO) {
+            val bitmap = loadBitmapFromUri(context, firstUri)
+            bitmap?.let { ensurePortraitBitmap(it) }
         }
     }
 
@@ -385,6 +293,21 @@ fun Panorama360Screen(
                     ) {
                         PreviousShotOverlay(
                             image = previousImageBitmap!!.asImageBitmap(),
+                            cameraContentWidthPx = cameraContentWidthPx,
+                            cameraContentHeightPx = cameraContentHeightPx,
+                            cameraOffsetTopPx = cameraOffsetTopPx,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+
+                    if (
+                        shotCount >= FIRST_OVERLAY_THRESHOLD &&
+                        firstImageBitmap != null &&
+                        cameraContentHeightPx > 0 &&
+                        cameraContentWidthPx > 0
+                    ) {
+                        FirstShotOverlay(
+                            image = firstImageBitmap!!.asImageBitmap(),
                             cameraContentWidthPx = cameraContentWidthPx,
                             cameraContentHeightPx = cameraContentHeightPx,
                             cameraOffsetTopPx = cameraOffsetTopPx,
@@ -495,33 +418,22 @@ fun Panorama360Screen(
                                 return@Button
                             }
 
-                            val firstUri = capturedImages.firstOrNull()
-                            val lastUri = capturedImages.lastOrNull()
-                            if (firstUri == null || lastUri == null) {
-                                context.showTopToast("Не удалось подготовить предпросмотр")
-                                return@Button
-                            }
+                            isProcessing = true
 
-                            alignmentOffsetX = 0f
-                            alignmentOffsetY = 0f
-                            alignmentError = null
-                            alignmentLoading = true
-                            showAlignmentSheet = true
+                            val workId = UUID.randomUUID()
+                            val request = OneTimeWorkRequestBuilder<PanoramaStitchWorker>()
+                                .setId(workId)
+                                .setInputData(
+                                    PanoramaStitchWorker.createInputData(
+                                        imageUris = capturedImages,
+                                        objectId = objectId
+                                    )
+                                )
+                                .build()
 
-                            coroutineScope.launch {
-                                val first = withContext(Dispatchers.IO) {
-                                    loadBitmapFromUri(context, firstUri)?.let { ensurePortraitBitmap(it) }
-                                }
-                                val last = withContext(Dispatchers.IO) {
-                                    loadBitmapFromUri(context, lastUri)?.let { ensurePortraitBitmap(it) }
-                                }
-                                alignmentFirstBitmap = first
-                                alignmentLastBitmap = last
-                                alignmentLoading = false
-                                if (first == null || last == null) {
-                                    alignmentError = "Не удалось загрузить кадры для сверки"
-                                }
-                            }
+                            workManager.enqueue(request)
+                            context.showTopToast("Панорама обрабатывается в фоне")
+                            onPanoramaScheduled(workId)
                         },
                         modifier = Modifier
                             .weight(1f)
@@ -633,6 +545,57 @@ private fun PreviousShotOverlay(
 }
 
 /**
+ * Полупрозрачный оверлей: левый фрагмент первого кадра поверх превью для замыкания круга.
+ */
+@Composable
+private fun FirstShotOverlay(
+    image: ImageBitmap,
+    cameraContentWidthPx: Int,
+    cameraContentHeightPx: Int,
+    cameraOffsetTopPx: Int,
+    overlayFraction: Float = 0.25f,
+    overlayAlpha: Float = 0.45f,
+    modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current
+    if (cameraContentWidthPx <= 0 || cameraContentHeightPx <= 0) return
+
+    val overlayWidthPx = (cameraContentWidthPx * overlayFraction)
+        .roundToInt()
+        .coerceIn(1, cameraContentWidthPx)
+
+    val scale = cameraContentHeightPx.toFloat() / image.height.toFloat()
+    val srcVisibleWidth = (overlayWidthPx / scale)
+        .roundToInt()
+        .coerceAtMost(image.width)
+        .coerceAtLeast(1)
+    val srcX = 0
+
+    val overlayWidthDp = with(density) { overlayWidthPx.toDp() }
+    val overlayHeightDp = with(density) { cameraContentHeightPx.toDp() }
+    val verticalOffsetPx = cameraOffsetTopPx.coerceAtLeast(0)
+
+    Box(modifier = modifier) {
+        Canvas(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .offset { IntOffset(0, verticalOffsetPx) }
+                .width(overlayWidthDp)
+                .height(overlayHeightDp)
+        ) {
+            drawImage(
+                image = image,
+                srcOffset = IntOffset(srcX, 0),
+                srcSize = IntSize(srcVisibleWidth, image.height),
+                dstOffset = IntOffset(0, 0),
+                dstSize = IntSize(overlayWidthPx, cameraContentHeightPx),
+                alpha = overlayAlpha
+            )
+        }
+    }
+}
+
+/**
  * Лазерный уровень: статичная линия по центру и динамическая линия по наклону устройства.
  */
 @Composable
@@ -666,216 +629,6 @@ private fun HorizonLevelOverlay(
             end = Offset(widthPx, dynamicY),
             strokeWidth = 2.dp.toPx()
         )
-    }
-}
-
-/**
- * Предпросмотр совмещения первого и последнего кадров перед склейкой.
- */
-@Composable
-private fun PanoramaAlignmentSheetContent(
-    alignmentFirstBitmap: Bitmap?,
-    alignmentLastBitmap: Bitmap?,
-    alignmentHorizontalOffset: Float,
-    alignmentVerticalOffset: Float,
-    alignmentLoading: Boolean,
-    alignmentError: String?,
-    onHorizontalOffsetChange: (Float) -> Unit,
-    onVerticalOffsetChange: (Float) -> Unit,
-    onStartStitch: () -> Unit,
-    onKeepShots: () -> Unit,
-    onCancelAll: () -> Unit
-) {
-    val canPreview = alignmentFirstBitmap != null && alignmentLastBitmap != null && alignmentError == null
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 24.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Text(
-            text = "Совместите первый и последний кадры",
-            style = MaterialTheme.typography.titleMedium,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth()
-        )
-        Text(
-            text = "Сместите последний кадр по горизонтали и вертикали, чтобы совпали линии горизонта и главный объект, затем выберите действие.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        when {
-            alignmentLoading -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 48.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    CircularProgressIndicator()
-                    Text("Подготавливаем предпросмотр…")
-                }
-            }
-            alignmentError != null -> {
-                Text(
-                    text = alignmentError,
-                    color = MaterialTheme.colorScheme.error,
-                    textAlign = TextAlign.Center,
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-            alignmentFirstBitmap != null && alignmentLastBitmap != null -> {
-                PanoramaAlignmentPreview(
-                    firstBitmap = alignmentFirstBitmap,
-                    lastBitmap = alignmentLastBitmap,
-                    horizontalOffset = alignmentHorizontalOffset,
-                    verticalOffset = alignmentVerticalOffset
-                )
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Slider(
-                        value = alignmentHorizontalOffset,
-                        onValueChange = onHorizontalOffsetChange,
-                        valueRange = -1f..1f,
-                        colors = SliderDefaults.colors(
-                            activeTrackColor = DarkGreen,
-                            thumbColor = DarkGreen
-                        )
-                    )
-                    Text(
-                        text = "Горизонталь: ${String.format(Locale.getDefault(), "%.2f", alignmentHorizontalOffset)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Slider(
-                        value = alignmentVerticalOffset,
-                        onValueChange = onVerticalOffsetChange,
-                        valueRange = -1f..1f,
-                        colors = SliderDefaults.colors(
-                            activeTrackColor = DarkGreen,
-                            thumbColor = DarkGreen
-                        )
-                    )
-                    Text(
-                        text = "Вертикаль: ${String.format(Locale.getDefault(), "%.2f", alignmentVerticalOffset)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Button(
-                onClick = onStartStitch,
-                enabled = canPreview && !alignmentLoading,
-                modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = DarkGreen,
-                    contentColor = White1
-                )
-            ) {
-                Text("Склеить панораму")
-            }
-
-            OutlinedButton(
-                onClick = onKeepShots,
-                enabled = !alignmentLoading,
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Оставить как есть")
-            }
-        }
-
-        TextButton(
-            onClick = onCancelAll,
-            enabled = !alignmentLoading,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Отменить съёмку")
-        }
-    }
-}
-
-@Composable
-private fun PanoramaAlignmentPreview(
-    firstBitmap: Bitmap,
-    lastBitmap: Bitmap,
-    horizontalOffset: Float,
-    verticalOffset: Float,
-    modifier: Modifier = Modifier
-) {
-    Card(
-        modifier = modifier
-            .fillMaxWidth()
-            .heightIn(min = 220.dp, max = 320.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.9f)
-        )
-    ) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 220.dp, max = 320.dp)
-        ) {
-            val firstImage = remember(firstBitmap) { firstBitmap.asImageBitmap() }
-            val lastImage = remember(lastBitmap) { lastBitmap.asImageBitmap() }
-            val maxWidthPx = constraints.maxWidth.takeIf { it > 0 }?.toFloat() ?: 0f
-            val maxHeightPx = constraints.maxHeight.takeIf { it > 0 }?.toFloat() ?: 0f
-            val translationX = horizontalOffset.coerceIn(-1f, 1f) * (maxWidthPx / 2f)
-            val translationY = verticalOffset.coerceIn(-1f, 1f) * (maxHeightPx / 2f)
-
-            Image(
-                bitmap = firstImage,
-                contentDescription = "Первый кадр",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-
-            Image(
-                bitmap = lastImage,
-                contentDescription = "Последний кадр",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        this.translationX = translationX
-                        this.translationY = translationY
-                        alpha = 0.65f
-                    }
-            )
-
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val strokeWidth = 2.dp.toPx()
-                val centerY = size.height / 2f
-                drawLine(
-                    color = Color.Red.copy(alpha = 0.7f),
-                    start = Offset(0f, centerY),
-                    end = Offset(size.width, centerY),
-                    strokeWidth = strokeWidth
-                )
-                val centerX = size.width / 2f
-                drawLine(
-                    color = Color.Red.copy(alpha = 0.4f),
-                    start = Offset(centerX, 0f),
-                    end = Offset(centerX, size.height),
-                    strokeWidth = strokeWidth
-                )
-            }
-        }
     }
 }
 
@@ -1014,15 +767,3 @@ private fun ensurePortraitBitmap(bitmap: Bitmap): Bitmap {
     }
 }
 
-private suspend fun deleteCapturedImages(context: Context, uris: List<Uri>) {
-    withContext(Dispatchers.IO) {
-        uris.forEach { uri ->
-            runCatching {
-                val rows = context.contentResolver.delete(uri, null, null)
-                Log.d("Panorama360", "Удаление кадра $uri -> $rows")
-            }.onFailure { error ->
-                Log.w("Panorama360", "Не удалось удалить временный кадр $uri: ${error.message}")
-            }
-        }
-    }
-}

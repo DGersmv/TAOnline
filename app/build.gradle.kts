@@ -28,6 +28,14 @@ android {
         versionName = "1.5"  // Обновлена версия
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++17")
+            }
+        }
     }
 
     signingConfigs {
@@ -66,6 +74,16 @@ android {
     buildFeatures {
         compose = true
     }
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
 }
 
 dependencies {
@@ -100,7 +118,7 @@ dependencies {
     
     // OpenCV для качественной склейки панорам
     // Используем официальный OpenCV из Maven Central (начиная с версии 4.9.0)
-    implementation("org.opencv:opencv:4.9.0")
+    implementation(files("libs/opencv-4.9.0.aar"))
 
     // ExifInterface для корректной ориентации изображений
     implementation("androidx.exifinterface:exifinterface:1.3.6")

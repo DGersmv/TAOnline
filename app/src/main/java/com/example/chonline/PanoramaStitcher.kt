@@ -18,12 +18,20 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.opencv.android.OpenCVLoader
 import org.opencv.android.Utils
+import org.opencv.calib3d.Calib3d
 import org.opencv.core.Core
 import org.opencv.core.CvType
+import org.opencv.core.DMatch
 import org.opencv.core.Mat
+import org.opencv.core.MatOfDMatch
+import org.opencv.core.MatOfKeyPoint
 import org.opencv.core.MatOfPoint
+import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
 import org.opencv.core.Rect
+import org.opencv.core.Size
+import org.opencv.features2d.BFMatcher
+import org.opencv.features2d.ORB
 import org.opencv.imgproc.Imgproc
 import java.io.File
 import java.io.FileOutputStream
@@ -45,10 +53,25 @@ class PanoramaStitcher {
         @Volatile
         private var isOpenCVInitialized = false
 
+        private val isNativeLibraryLoaded: Boolean = run {
+            try {
+                System.loadLibrary("panorama_stitcher")
+                Log.d("PanoramaStitcher", "Native panorama library loaded")
+                true
+            } catch (e: UnsatisfiedLinkError) {
+                Log.e("PanoramaStitcher", "Не удалось загрузить нативную библиотеку", e)
+                false
+            }
+        }
+
         private const val MAX_INPUT_WIDTH = 1600
         private const val MAX_INPUT_HEIGHT = 1600
         private const val OVERLAP_FRACTION = 0.25f
         private const val MAX_VERTICAL_SHIFT = 40
+        private const val HOMOGRAPHY_MIN_MATCHES = 25
+        private const val LOOP_SEAM_FRACTION = 0.05f
+        private const val NATIVE_MAX_INPUT_WIDTH = 900
+        private const val STITCHER_OK = 0
         
         /**
          * Инициализировать OpenCV (вызывается при первом использовании)
@@ -57,7 +80,7 @@ class PanoramaStitcher {
             if (!isOpenCVInitialized) {
                 synchronized(this) {
                     if (!isOpenCVInitialized) {
-                        isOpenCVInitialized = OpenCVLoader.initLocal()
+                        isOpenCVInitialized = OpenCVLoader.initDebug()
                         if (isOpenCVInitialized) {
                             Log.d("PanoramaStitcher", "OpenCV успешно инициализирован")
                         } else {
@@ -68,6 +91,9 @@ class PanoramaStitcher {
             }
             return isOpenCVInitialized
         }
+
+        @JvmStatic
+        private external fun nativeStitch(imageMatAddrs: LongArray, panoramaAddr: Long): Int
     }
 
     /**
@@ -75,9 +101,7 @@ class PanoramaStitcher {
      */
     suspend fun stitchPanorama(
         imageUris: List<Uri>,
-        context: Context,
-        alignmentOffsetX: Float = 0f,
-        alignmentOffsetY: Float = 0f
+        context: Context
     ): Uri? = withContext(Dispatchers.IO) {
         try {
             if (imageUris.isEmpty()) {
@@ -127,11 +151,7 @@ class PanoramaStitcher {
                 }
             }
 
-            val preparedBitmaps = applyAlignmentOffsets(
-                bitmaps = resized,
-                offsetXFraction = alignmentOffsetX,
-                offsetYFraction = alignmentOffsetY
-            )
+            val preparedBitmaps = alignClosingFrame(resized)
 
             val panoramaMat = stitchWithStitcher(preparedBitmaps) ?: run {
                 Log.w(TAG, "OpenCV Stitcher не справился, возвращаемся к простому наложению")
@@ -140,8 +160,13 @@ class PanoramaStitcher {
 
             preparedBitmaps.forEach { it.recycle() }
 
-            val croppedPanorama = cropBlackBorders(panoramaMat)
-            panoramaMat.release()
+            val seamAlignedPanorama = applyLoopClosingBlend(panoramaMat).also {
+                panoramaMat.release()
+            }
+
+            val croppedPanorama = cropBlackBorders(seamAlignedPanorama).also {
+                seamAlignedPanorama.release()
+            }
 
             Log.d(TAG, "Панорама успешно склеена. Размер: ${croppedPanorama.width()}x${croppedPanorama.height()}")
 
@@ -157,15 +182,10 @@ class PanoramaStitcher {
     }
 
     private fun stitchWithStitcher(bitmaps: List<Bitmap>): Mat? {
-        if (bitmaps.size < 2) return null
-
-        val stitcherClass = try {
-            Class.forName("org.opencv.stitching.Stitcher")
-        } catch (e: ClassNotFoundException) {
-            Log.w(TAG, "OpenCV Stitcher недоступен в сборке: ${e.message}")
-            return null
-        } catch (e: UnsatisfiedLinkError) {
-            Log.w(TAG, "OpenCV Stitcher недоступен: ${e.message}")
+        if (bitmaps.size < 2 || !isNativeLibraryLoaded) {
+            if (!isNativeLibraryLoaded) {
+                Log.w(TAG, "Нативная библиотека Stitcher недоступна, используем fallback")
+            }
             return null
         }
 
@@ -179,38 +199,45 @@ class PanoramaStitcher {
                 val bgr = Mat()
                 Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
                 rgba.release()
-                sourceMats.add(bgr)
-                Log.d(TAG, "Stitcher input frame #$index -> ${bgr.cols()}x${bgr.rows()}")
+
+                val finalMat = if (bgr.cols() > NATIVE_MAX_INPUT_WIDTH) {
+                    val scale = NATIVE_MAX_INPUT_WIDTH.toDouble() / bgr.cols().toDouble()
+                    val newHeight = (bgr.rows() * scale).roundToInt().coerceAtLeast(1)
+                    val resized = Mat()
+                    Imgproc.resize(
+                        bgr,
+                        resized,
+                        Size(NATIVE_MAX_INPUT_WIDTH.toDouble(), newHeight.toDouble()),
+                        0.0,
+                        0.0,
+                        Imgproc.INTER_AREA
+                    )
+                    bgr.release()
+                    resized
+                } else {
+                    bgr
+                }
+
+                sourceMats.add(finalMat)
+                Log.d(TAG, "Stitcher input frame #$index -> ${finalMat.cols()}x${finalMat.rows()}")
             }
 
-            val panoramaMode = stitcherClass.getField("PANORAMA").getInt(null)
-            val createMethod = stitcherClass.getMethod("create", Int::class.javaPrimitiveType)
-            val stitcherInstance = createMethod.invoke(null, panoramaMode)
-
-            runCatching {
-                stitcherClass.getMethod("setWaveCorrection", Boolean::class.javaPrimitiveType)
-                    .invoke(stitcherInstance, true)
-            }
-            runCatching {
-                stitcherClass.getMethod("setPanoConfidenceThresh", Double::class.javaPrimitiveType)
-                    .invoke(stitcherInstance, 0.7)
-            }
-
-            val stitchMethod = stitcherClass.getMethod("stitch", java.util.List::class.java, Mat::class.java)
-            val status = stitchMethod.invoke(stitcherInstance, sourceMats, panorama) as? Int ?: -1
-
-            val okStatus = stitcherClass.getField("OK").getInt(null)
-
-            if (status == okStatus) {
-                Log.d(TAG, "OpenCV Stitcher вернул OK: ${panorama.cols()}x${panorama.rows()}")
+            val addresses = LongArray(sourceMats.size) { sourceMats[it].nativeObj }
+            val status = nativeStitch(addresses, panorama.nativeObj)
+            if (status == STITCHER_OK && !panorama.empty()) {
+                Log.d(TAG, "Native Stitcher OK: ${panorama.cols()}x${panorama.rows()}")
                 panorama
             } else {
-                Log.w(TAG, "OpenCV Stitcher завершился со статусом $status")
+                Log.w(TAG, "Native Stitcher завершился со статусом $status")
                 panorama.release()
                 null
             }
+        } catch (e: UnsatisfiedLinkError) {
+            Log.e(TAG, "Ошибка загрузки нативного Stitcher: ${e.message}", e)
+            panorama.release()
+            null
         } catch (e: Exception) {
-            Log.e(TAG, "Ошибка OpenCV Stitcher: ${e.message}", e)
+            Log.e(TAG, "Ошибка в нативном Stitcher: ${e.message}", e)
             panorama.release()
             null
         } finally {
@@ -325,64 +352,331 @@ class PanoramaStitcher {
         return Pair(dx, dy)
     }
 
-    private fun applyAlignmentOffsets(
-        bitmaps: List<Bitmap>,
-        offsetXFraction: Float,
-        offsetYFraction: Float
-    ): List<Bitmap> {
+    private fun applyLoopClosingBlend(source: Mat, seamFraction: Float = LOOP_SEAM_FRACTION): Mat {
+        return try {
+            val width = source.cols()
+            val height = source.rows()
+            if (width <= 0 || height <= 0) {
+                return source.clone()
+            }
+
+            val seamWidth = (width * seamFraction)
+                .roundToInt()
+                .coerceIn(4, width / 3)
+
+            if (seamWidth <= 4 || width - seamWidth <= 0) {
+                return source.clone()
+            }
+
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            Utils.matToBitmap(source, bitmap)
+
+            val pixels = IntArray(width * height)
+            bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+
+            val dx = estimateSeamShift(pixels, width, height, seamWidth)
+            if (dx != 0) {
+                Log.d(TAG, "Loop seam shift detected: dx=$dx")
+                shiftColumns(pixels, width, height, dx)
+            }
+
+            val denom = (seamWidth - 1).coerceAtLeast(1)
+            for (y in 0 until height) {
+                val rowOffset = y * width
+                for (x in 0 until seamWidth) {
+                    val leftIndex = rowOffset + x
+                    val rightIndex = rowOffset + (width - seamWidth + x)
+                    if (rightIndex in pixels.indices) {
+                        val alpha = x.toFloat() / denom
+                        pixels[leftIndex] = blendColors(pixels[leftIndex], pixels[rightIndex], alpha)
+                    }
+                }
+            }
+
+            bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+
+            val croppedBitmap = Bitmap.createBitmap(bitmap, 0, 0, width - seamWidth, height)
+            val result = Mat()
+            Utils.bitmapToMat(croppedBitmap, result)
+
+            bitmap.recycle()
+            croppedBitmap.recycle()
+
+            Log.d(TAG, "Loop seam blended and cropped: seamWidth=$seamWidth, newWidth=${result.cols()}")
+            result
+        } catch (e: Exception) {
+            Log.w(TAG, "Не удалось сгладить шов: ${e.message}")
+            source.clone()
+        }
+    }
+
+    private fun estimateSeamShift(pixels: IntArray, width: Int, height: Int, seamWidth: Int): Int {
+        if (width <= seamWidth) return 0
+
+        val overlapWidth = seamWidth.coerceAtLeast(8)
+        val firstBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val secondBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        firstBitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+        secondBitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+
+        val leftBitmap = Bitmap.createBitmap(firstBitmap, 0, 0, overlapWidth, height)
+        val rightBitmap = Bitmap.createBitmap(secondBitmap, width - overlapWidth, 0, overlapWidth, height)
+
+        val leftMat = Mat()
+        val rightMat = Mat()
+        Utils.bitmapToMat(leftBitmap, leftMat)
+        Utils.bitmapToMat(rightBitmap, rightMat)
+        Imgproc.cvtColor(leftMat, leftMat, Imgproc.COLOR_RGBA2GRAY)
+        Imgproc.cvtColor(rightMat, rightMat, Imgproc.COLOR_RGBA2GRAY)
+
+        val resultCols = leftMat.cols() - rightMat.cols() + 1
+        val resultRows = leftMat.rows() - rightMat.rows() + 1
+        val result = Mat(resultRows, resultCols, CvType.CV_32FC1)
+        Imgproc.matchTemplate(leftMat, rightMat, result, Imgproc.TM_CCOEFF_NORMED)
+        val mmr = Core.minMaxLoc(result)
+        val bestX = mmr.maxLoc.x.roundToInt()
+
+        leftBitmap.recycle()
+        rightBitmap.recycle()
+        firstBitmap.recycle()
+        secondBitmap.recycle()
+        leftMat.release()
+        rightMat.release()
+        result.release()
+
+        return bestX - overlapWidth
+    }
+
+    private fun shiftColumns(pixels: IntArray, width: Int, height: Int, dx: Int) {
+        val shift = dx.mod(width)
+        if (shift == 0) return
+
+        val temp = IntArray(width)
+        for (y in 0 until height) {
+            val rowOffset = y * width
+            for (x in 0 until width) {
+                val newX = (x + shift + width) % width
+                temp[newX] = pixels[rowOffset + x]
+            }
+            for (x in 0 until width) {
+                pixels[rowOffset + x] = temp[x]
+            }
+        }
+    }
+
+    private fun blendColors(left: Int, right: Int, alpha: Float): Int {
+        val clamped = alpha.coerceIn(0f, 1f)
+        val inv = 1f - clamped
+
+        val lr = Color.red(left)
+        val lg = Color.green(left)
+        val lb = Color.blue(left)
+
+        val rr = Color.red(right)
+        val rg = Color.green(right)
+        val rb = Color.blue(right)
+
+        val r = (lr * inv + rr * clamped).roundToInt().coerceIn(0, 255)
+        val g = (lg * inv + rg * clamped).roundToInt().coerceIn(0, 255)
+        val b = (lb * inv + rb * clamped).roundToInt().coerceIn(0, 255)
+
+        return Color.argb(255, r, g, b)
+    }
+
+    private fun computeHomography(reference: Bitmap, candidate: Bitmap): Mat? {
+        val refMat = Mat()
+        val candMat = Mat()
+        val keypointsRef = MatOfKeyPoint()
+        val keypointsCand = MatOfKeyPoint()
+        val descriptorsRef = Mat()
+        val descriptorsCand = Mat()
+        return try {
+            Utils.bitmapToMat(reference, refMat)
+            Utils.bitmapToMat(candidate, candMat)
+            Imgproc.cvtColor(refMat, refMat, Imgproc.COLOR_RGBA2GRAY)
+            Imgproc.cvtColor(candMat, candMat, Imgproc.COLOR_RGBA2GRAY)
+
+            val orb = ORB.create(4000)
+            orb.detectAndCompute(refMat, Mat(), keypointsRef, descriptorsRef)
+            orb.detectAndCompute(candMat, Mat(), keypointsCand, descriptorsCand)
+
+            if (descriptorsRef.empty() || descriptorsCand.empty()) {
+                return null
+            }
+
+            val matcher = BFMatcher.create(Core.NORM_HAMMING, false)
+            val knnMatches = ArrayList<MatOfDMatch>()
+            matcher.knnMatch(descriptorsCand, descriptorsRef, knnMatches, 2)
+
+            val goodMatches = ArrayList<org.opencv.core.DMatch>()
+            for (mat in knnMatches) {
+                val matches = mat.toArray()
+                if (matches.size >= 2) {
+                    val m1 = matches[0]
+                    val m2 = matches[1]
+                    if (m1.distance < 0.75f * m2.distance) {
+                        goodMatches.add(m1)
+                    }
+                }
+                mat.release()
+            }
+            matcher.clear()
+
+            if (goodMatches.size < HOMOGRAPHY_MIN_MATCHES) {
+                return null
+            }
+
+            val candPoints = ArrayList<Point>(goodMatches.size)
+            val refPoints = ArrayList<Point>(goodMatches.size)
+            val candArray = keypointsCand.toArray()
+            val refArray = keypointsRef.toArray()
+            goodMatches.forEach { match ->
+                candPoints.add(candArray[match.queryIdx].pt)
+                refPoints.add(refArray[match.trainIdx].pt)
+            }
+
+            val candMatPoints = MatOfPoint2f(*candPoints.toTypedArray())
+            val refMatPoints = MatOfPoint2f(*refPoints.toTypedArray())
+            val mask = Mat()
+            val homography = Calib3d.findHomography(candMatPoints, refMatPoints, Calib3d.RANSAC, 4.0, mask)
+
+            candMatPoints.release()
+            refMatPoints.release()
+            mask.release()
+            if (homography.empty()) {
+                homography.release()
+                null
+            } else {
+                homography
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Не удалось вычислить гомографию: ${e.message}")
+            null
+        } finally {
+            refMat.release()
+            candMat.release()
+            keypointsRef.release()
+            keypointsCand.release()
+            descriptorsRef.release()
+            descriptorsCand.release()
+        }
+    }
+
+    private fun warpBitmapWithHomography(
+        bitmap: Bitmap,
+        homography: Mat,
+        targetWidth: Int,
+        targetHeight: Int
+    ): Bitmap? {
+        val sourceMat = Mat()
+        val warpedMat = Mat()
+        val rgba = Mat()
+        return try {
+            Utils.bitmapToMat(bitmap, sourceMat)
+            Imgproc.cvtColor(sourceMat, sourceMat, Imgproc.COLOR_RGBA2BGR)
+
+            Imgproc.warpPerspective(
+                sourceMat,
+                warpedMat,
+                homography,
+                org.opencv.core.Size(targetWidth.toDouble(), targetHeight.toDouble()),
+                Imgproc.INTER_LINEAR
+            )
+
+            Imgproc.cvtColor(warpedMat, rgba, Imgproc.COLOR_BGR2RGBA)
+            val resultBitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+            Utils.matToBitmap(rgba, resultBitmap)
+            resultBitmap
+        } catch (e: Exception) {
+            Log.w(TAG, "Не удалось применить гомографию: ${e.message}")
+            null
+        } finally {
+            sourceMat.release()
+            warpedMat.release()
+            rgba.release()
+        }
+    }
+
+    private fun alignClosingFrame(bitmaps: List<Bitmap>): List<Bitmap> {
         if (bitmaps.size < 2) return bitmaps
-        val clampedX = offsetXFraction.coerceIn(-1f, 1f)
-        val clampedY = offsetYFraction.coerceIn(-1f, 1f)
-        if (clampedX == 0f && clampedY == 0f) return bitmaps
 
         val lastIndex = bitmaps.lastIndex
-        if (lastIndex < 1) return bitmaps
+        val first = bitmaps.first()
+        val previous = bitmaps[lastIndex - 1]
+        val originalLast = bitmaps[lastIndex]
+        var currentLast = originalLast
+        var modified = false
 
-        val lastBitmap = bitmaps[lastIndex]
-        val width = lastBitmap.width
-        val height = lastBitmap.height
-        if (width <= 0 || height <= 0) return bitmaps
+        fun replaceBitmap(newBitmap: Bitmap) {
+            if (currentLast !== newBitmap) {
+                if (currentLast !== originalLast && !currentLast.isRecycled) {
+                    currentLast.recycle()
+                }
+                currentLast = newBitmap
+                modified = true
+            }
+        }
 
-        val dx = (clampedX * width / 2f).roundToInt()
-        val dy = (clampedY * height / 2f).roundToInt()
-        if (dx == 0 && dy == 0) return bitmaps
+        computeHomography(previous, currentLast)?.let { homography ->
+            warpBitmapWithHomography(currentLast, homography, previous.width, previous.height)?.let { warped ->
+                replaceBitmap(warped)
+            }
+            homography.release()
+        }
 
-        val config = lastBitmap.config ?: Bitmap.Config.ARGB_8888
-        val shifted = Bitmap.createBitmap(width, height, config)
+        if (first.width == currentLast.width && first.height == currentLast.height) {
+            val overlapWidth = (first.width * OVERLAP_FRACTION)
+                .roundToInt()
+                .coerceIn(1, first.width - 1)
+            val (dx, dy) = computeOffset(first, currentLast, overlapWidth)
+            if (dx != 0 || dy != 0) {
+                replaceBitmap(shiftBitmap(currentLast, dx, dy))
+            }
+        }
+
+        return if (modified) {
+            if (!originalLast.isRecycled && originalLast !== currentLast) {
+                originalLast.recycle()
+            }
+            bitmaps.toMutableList().also { it[lastIndex] = currentLast }
+        } else {
+            bitmaps
+        }
+    }
+
+    private fun shiftBitmap(source: Bitmap, dx: Int, dy: Int): Bitmap {
+        val config = source.config ?: Bitmap.Config.ARGB_8888
+        val shifted = Bitmap.createBitmap(source.width, source.height, config)
         val canvas = Canvas(shifted)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { isFilterBitmap = true }
 
-        canvas.drawBitmap(lastBitmap, dx.toFloat(), dy.toFloat(), paint)
+        canvas.drawBitmap(source, dx.toFloat(), dy.toFloat(), paint)
 
         if (dx != 0) {
-            val fillWidth = abs(dx).coerceAtMost(width)
-            val srcX = if (dx > 0) lastBitmap.width - 1 else 0
-            val srcRect = android.graphics.Rect(srcX, 0, srcX + 1, lastBitmap.height)
+            val fillWidth = abs(dx).coerceAtMost(source.width)
+            val srcX = if (dx > 0) source.width - 1 else 0
+            val srcRect = android.graphics.Rect(srcX, 0, srcX + 1, source.height)
             val dstRect = if (dx > 0) {
-                android.graphics.Rect(0, 0, fillWidth, height)
+                android.graphics.Rect(0, 0, fillWidth, source.height)
             } else {
-                android.graphics.Rect(width - fillWidth, 0, width, height)
+                android.graphics.Rect(source.width - fillWidth, 0, source.width, source.height)
             }
-            canvas.drawBitmap(lastBitmap, srcRect, dstRect, paint)
+            canvas.drawBitmap(source, srcRect, dstRect, paint)
         }
 
         if (dy != 0) {
-            val fillHeight = abs(dy).coerceAtMost(height)
-            val srcY = if (dy > 0) lastBitmap.height - 1 else 0
-            val srcRect = android.graphics.Rect(0, srcY, lastBitmap.width, srcY + 1)
+            val fillHeight = abs(dy).coerceAtMost(source.height)
+            val srcY = if (dy > 0) source.height - 1 else 0
+            val srcRect = android.graphics.Rect(0, srcY, source.width, srcY + 1)
             val dstRect = if (dy > 0) {
-                android.graphics.Rect(0, 0, width, fillHeight)
+                android.graphics.Rect(0, 0, source.width, fillHeight)
             } else {
-                android.graphics.Rect(0, height - fillHeight, width, height)
+                android.graphics.Rect(0, source.height - fillHeight, source.width, source.height)
             }
-            canvas.drawBitmap(lastBitmap, srcRect, dstRect, paint)
+            canvas.drawBitmap(source, srcRect, dstRect, paint)
         }
 
-        lastBitmap.recycle()
-
-        val mutable = bitmaps.toMutableList()
-        mutable[lastIndex] = shifted
-        return mutable
+        return shifted
     }
 
     private fun blendOverlap(
